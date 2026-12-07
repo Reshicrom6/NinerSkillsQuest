@@ -36,12 +36,21 @@ export function createApiServer({
     }));
   }
 
+  async function getItinerary() {
+    const activities = await prismaClient.itineraryActivity.findMany({
+      where: { studentId },
+      include: { recommendation: true },
+      orderBy: [{ position: "asc" }, { createdAt: "asc" }, { recommendationId: "asc" }],
+    });
+    return activities.map(({ recommendation, completed }) => ({ ...recommendation, completed }));
+  }
+
   return createServer(async (request, response) => {
     if (request.method === "OPTIONS") {
       response.writeHead(204, {
         "Access-Control-Allow-Origin": "http://localhost:5173",
         "Access-Control-Allow-Headers": "Content-Type",
-        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+        "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
       });
       response.end();
       return;
@@ -49,6 +58,81 @@ export function createApiServer({
 
     try {
       const url = new URL(request.url, `http://${request.headers.host}`);
+      if (url.pathname === "/api/itinerary" && request.method === "GET") {
+        sendJson(response, 200, await getItinerary());
+        return;
+      }
+      if (url.pathname === "/api/itinerary/order" && request.method === "PATCH") {
+        const body = await readJson(request);
+        const ids = body?.recommendationIds;
+        if (!Array.isArray(ids) || !ids.every((id) => typeof id === "string") || new Set(ids).size !== ids.length) {
+          sendJson(response, 400, { error: "Provide each saved activity exactly once." });
+          return;
+        }
+        const saved = await prismaClient.$transaction(async (transaction) => {
+          const activities = await transaction.itineraryActivity.findMany({ where: { studentId } });
+          if (activities.length !== ids.length || activities.some((activity) => !ids.includes(activity.recommendationId))) return false;
+          for (const [position, recommendationId] of ids.entries()) {
+            await transaction.itineraryActivity.updateMany({ where: { studentId, recommendationId }, data: { position } });
+          }
+          return true;
+        }, { isolationLevel: "Serializable" });
+        if (!saved) {
+          sendJson(response, 409, { error: "Saved activities changed. Reload your itinerary before reordering." });
+          return;
+        }
+        sendJson(response, 200, await getItinerary());
+        return;
+      }
+      if (url.pathname === "/api/itinerary" && request.method === "POST") {
+        const body = await readJson(request);
+        const recommendationId = body?.recommendationId;
+        if (typeof recommendationId !== "string" || !recommendationId) {
+          sendJson(response, 400, { error: "Choose a recommendation to save." });
+          return;
+        }
+        const recommendation = await prismaClient.recommendation.findUnique({
+          where: { id: recommendationId },
+        });
+        if (!recommendation) {
+          sendJson(response, 400, { error: "Recommendation unavailable. Refresh and choose another activity." });
+          return;
+        }
+        // Idempotent saves also handle retries after a lost response.
+        const last = await prismaClient.itineraryActivity.aggregate({ where: { studentId }, _max: { position: true } });
+        await prismaClient.itineraryActivity.upsert({
+          where: { studentId_recommendationId: { studentId, recommendationId } },
+          update: {},
+          create: { studentId, recommendationId, position: (last._max.position ?? -1) + 1 },
+        });
+        sendJson(response, 200, await getItinerary());
+        return;
+      }
+      const itineraryMatch = url.pathname.match(/^\/api\/itinerary\/([^/]+)$/);
+      if (itineraryMatch && request.method === "PATCH") {
+        const body = await readJson(request);
+        if (typeof body?.completed !== "boolean") {
+          sendJson(response, 400, { error: "completed must be true or false." });
+          return;
+        }
+        const result = await prismaClient.itineraryActivity.updateMany({
+          where: { studentId, recommendationId: decodeURIComponent(itineraryMatch[1]) },
+          data: { completed: body.completed },
+        });
+        if (result.count === 0) {
+          sendJson(response, 404, { error: "Saved activity not found. Reload your itinerary." });
+          return;
+        }
+        sendJson(response, 200, await getItinerary());
+        return;
+      }
+      if (itineraryMatch && request.method === "DELETE") {
+        await prismaClient.itineraryActivity.deleteMany({
+          where: { studentId, recommendationId: decodeURIComponent(itineraryMatch[1]) },
+        });
+        sendJson(response, 200, await getItinerary());
+        return;
+      }
       if (url.pathname === "/api/courses/completed" && request.method === "GET") {
         sendJson(response, 200, await getSelections());
         return;
@@ -83,6 +167,10 @@ export function createApiServer({
 
       sendJson(response, 404, { error: "Not found." });
     } catch (error) {
+      if (error instanceof SyntaxError || error instanceof URIError) {
+        sendJson(response, 400, { error: "Invalid request. Refresh and try again." });
+        return;
+      }
       if (error?.code === "P2002") {
         sendJson(response, 409, { error: "That course is already selected." });
         return;
