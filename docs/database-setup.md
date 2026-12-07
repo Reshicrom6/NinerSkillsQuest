@@ -232,6 +232,7 @@ credentials or private connection strings.
 
 | Team member | Operation | Result |
 | --- | --- | --- |
+| Rithik Neil Epuru (local PostgreSQL 17) | Prisma migration status; API GET (200); invalid-input rejection (400); completed-course POST (201); SQL record verification; API retrieval (200) | Passed |
 | Kaushal Gajula (local environment) | Migration status, seed, API add, duplicate and invalid-course rejection, API restart/retrieve, remove | Passed |
 | Kaushal Gajula (Supabase development project) | Applied migration and seed; API add, duplicate and invalid-course rejection, API restart/retrieve, remove, temporary-student cleanup | Passed |
 | Teammate 2 | Pending individual verification | Pending |
