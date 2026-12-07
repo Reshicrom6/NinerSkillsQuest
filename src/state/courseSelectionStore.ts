@@ -9,6 +9,7 @@ export interface CourseSelectionState extends StudentSelections {
   completedCourses: Course[];
   skills: Skill[];
   persistenceMessage: string | null;
+  isLoading: boolean;
 }
 
 type Listener = (state: CourseSelectionState) => void;
@@ -18,8 +19,10 @@ export class CourseSelectionStore {
   private readonly courseById: Map<string, Course>;
   private readonly skillById: Map<string, Skill>;
   private readonly storage: StoragePort | null;
+  private readonly apiEnabled: boolean;
   private completedCourseIds: string[] = [];
   private persistenceMessage: string | null = null;
+  private isLoading = false;
 
   constructor(
     storage?: StoragePort,
@@ -28,8 +31,13 @@ export class CourseSelectionStore {
   ) {
     this.courseById = new Map(courseCatalog.map((course) => [course.id, course]));
     this.skillById = new Map(skillCatalog.map((skill) => [skill.id, skill]));
-    this.storage = storage === undefined ? this.getBrowserStorage() : storage;
-    this.loadSelections();
+    this.apiEnabled = storage === undefined && typeof window !== "undefined";
+    this.storage = storage === undefined ? null : storage;
+    if (this.apiEnabled) {
+      void this.loadFromApi();
+    } else {
+      this.loadSelections();
+    }
   }
 
   getState(): CourseSelectionState {
@@ -54,6 +62,7 @@ export class CourseSelectionStore {
       completedCourses,
       skills: derivedSkills,
       persistenceMessage: this.persistenceMessage,
+      isLoading: this.isLoading,
     };
   }
 
@@ -63,25 +72,48 @@ export class CourseSelectionStore {
   }
 
   addCourse(courseId: string): void {
-    this.addCourses([courseId]);
-  }
-
-  addCourses(courseIds: readonly string[]): string[] {
-    const existingIds = new Set(this.completedCourseIds);
-    const addedIds = [...new Set(courseIds)].filter(
-      (courseId) => this.courseById.has(courseId) && !existingIds.has(courseId),
-    );
-    if (addedIds.length === 0) {
-      return [];
+    if (this.apiEnabled) {
+      void this.addCourseThroughApi(courseId);
+      return;
     }
 
-    this.completedCourseIds = [...this.completedCourseIds, ...addedIds];
+    if (!this.courseById.has(courseId) || this.completedCourseIds.includes(courseId)) {
+      return;
+    }
+
+    this.completedCourseIds = [...this.completedCourseIds, courseId];
     this.saveSelections();
     this.notify();
-    return addedIds;
+  }
+
+  async addCourses(courseIds: readonly string[]): Promise<{ addedIds: string[]; error: string | null }> {
+    const ids = [...new Set(courseIds)];
+    if (ids.some((id) => !this.courseById.has(id))) {
+      return { addedIds: [], error: "One or more courses are not in the supported catalog." };
+    }
+
+    const addedIds: string[] = [];
+    for (const id of ids) {
+      if (this.completedCourseIds.includes(id)) continue;
+      if (this.apiEnabled) {
+        if (!(await this.addCourseThroughApi(id))) {
+          return { addedIds, error: this.persistenceMessage ?? "The course could not be saved." };
+        }
+      } else {
+        this.addCourse(id);
+        if (this.persistenceMessage) return { addedIds: [...addedIds, id], error: this.persistenceMessage };
+      }
+      addedIds.push(id);
+    }
+    return { addedIds, error: null };
   }
 
   removeCourse(courseId: string): void {
+    if (this.apiEnabled) {
+      void this.removeCourseThroughApi(courseId);
+      return;
+    }
+
     if (!this.completedCourseIds.includes(courseId)) {
       return;
     }
@@ -98,6 +130,74 @@ export class CourseSelectionStore {
       this.persistenceMessage =
         "Your selections will work for this session, but browser storage is unavailable.";
       return null;
+    }
+  }
+
+  private async loadFromApi(): Promise<void> {
+      this.isLoading = true;
+      this.notify();
+      try {
+        const response = await fetch("/api/courses/completed");
+        if (!response.ok) {
+          throw new Error("The saved courses could not be loaded.");
+        }
+        const selections = (await response.json()) as Course[];
+        this.completedCourseIds = selections.map((course) => course.id);
+        this.persistenceMessage = null;
+      } catch (error) {
+        this.persistenceMessage =
+          error instanceof Error ? error.message : "The saved courses could not be loaded.";
+      } finally {
+        this.isLoading = false;
+        this.notify();
+      }
+    }
+
+  private async addCourseThroughApi(courseId: string): Promise<boolean> {
+      try {
+        const response = await fetch("/api/courses/completed", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ courseId }),
+        });
+        const body = (await response.json()) as { error?: string } | Course[];
+        if (!response.ok) {
+          throw new Error("error" in body ? body.error ?? "The course could not be saved." : "The course could not be saved.");
+        }
+        if (!Array.isArray(body)) {
+          throw new Error("The course API returned an invalid response.");
+        }
+        this.completedCourseIds = body.map((course) => course.id);
+        if (!this.completedCourseIds.includes(courseId)) {
+          throw new Error("The course API did not confirm the saved course.");
+        }
+        this.persistenceMessage = null;
+        this.notify();
+        return true;
+      } catch (error) {
+        this.persistenceMessage =
+          error instanceof Error ? error.message : "The course could not be saved.";
+        this.notify();
+        return false;
+      }
+    }
+
+  private async removeCourseThroughApi(courseId: string): Promise<void> {
+      try {
+        const response = await fetch(`/api/courses/completed/${encodeURIComponent(courseId)}`, {
+          method: "DELETE",
+        });
+        const body = (await response.json()) as { error?: string } | Course[];
+        if (!response.ok) {
+          throw new Error("error" in body ? body.error ?? "The course could not be removed." : "The course could not be removed.");
+        }
+        this.completedCourseIds = (Array.isArray(body) ? body : []).map((course) => course.id);
+        this.persistenceMessage = null;
+        this.notify();
+      } catch (error) {
+        this.persistenceMessage =
+          error instanceof Error ? error.message : "The course could not be removed.";
+        this.notify();
     }
   }
 

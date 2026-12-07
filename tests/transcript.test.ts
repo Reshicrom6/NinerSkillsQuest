@@ -32,6 +32,12 @@ describe("synthetic transcript extraction", () => {
     expect(parsed[3].reason).toMatch(/grade/i);
   });
 
+  it("does not mistake an article in a title for a passing grade", () => {
+    const [course] = parseTranscriptText("ITCS 2214 A Study of Algorithms F", courses);
+    expect(course.status).toBe("excluded");
+    expect(course.grade).toBe("F");
+  });
+
   it("reports empty and unsupported files before attempting to parse them", async () => {
     await expect(
       parseTranscriptPdf(new File([], "empty.pdf", { type: "application/pdf" }), courses),

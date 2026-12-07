@@ -1,11 +1,22 @@
-import { courses, skillsById } from "./data/catalog";
+import { courses, skills, skillsById } from "./data/catalog";
 import { careerRoadmaps, employerProfiles } from "./data/careerGoals";
 import { careerGoalStore } from "./state/careerGoalStore";
 import { courseSelectionStore } from "./state/courseSelectionStore";
 import { demoSessionStore } from "./state/demoSessionStore";
 import { getRecommendationsForSkill } from "./data/recommendations";
-import { compareTargetSkills } from "./data/skillGap";
+import { combineSkillIds, compareTargetSkills } from "./data/skillGap";
 import { recommendationStore } from "./state/recommendationStore";
+import { experienceStore, validateExperience } from "./state/experienceStore";
+import {
+  experienceTypes,
+  type ExperienceInput,
+  type ExperienceValidationErrors,
+} from "./types";
+import { calculateReadiness } from "./data/readiness";
+import { itineraryStore } from "./state/itineraryStore";
+import { itineraryRecommendations, activityTypeLabels } from "./data/itineraryRecommendations";
+import type { ItineraryRecommendation } from "./data/itineraryRecommendations";
+import { parseTranscriptPdf, type TranscriptCourseCandidate } from "./data/transcript";
 import "./style.css";
 
 function getApplicationRoot(): HTMLDivElement {
@@ -20,6 +31,29 @@ const root = getApplicationRoot();
 const announcer = document.querySelector<HTMLDivElement>("#announcer");
 let searchQuery = "";
 let draftCourseId = "";
+let activeEntryTab: "course" | "experience" = "course";
+let editingExperienceId: string | null = null;
+let transcriptCandidates: TranscriptCourseCandidate[] | null = null;
+const transcriptSelectedIds = new Set<string>();
+let transcriptMessage = "";
+let transcriptController: AbortController | null = null;
+let transcriptImporting = false;
+
+let experienceDraft: ExperienceInput = {
+  title: "",
+  type: "",
+  description: "",
+  portfolioUrl: "",
+  skillIds: [],
+};
+
+let experienceErrors: ExperienceValidationErrors = {};
+type AppPage = "career-goal" | "courses" | "skill-review" | "dashboard";
+
+function getActivePage(): AppPage {
+  const page = window.location.hash.slice(1);
+  return page === "dashboard" || page === "career-goal" || page === "skill-review" ? page : "courses";
+}
 
 function announce(message: string): void {
   if (announcer) {
@@ -58,9 +92,11 @@ function getSaveAnnouncementText(
   courseState: ReturnType<typeof courseSelectionStore.getState>,
   careerGoal: ReturnType<typeof careerGoalStore.getState>,
 ): string {
+  const experienceState = experienceStore.getState();
   const courseMessage =
     courseState.persistenceMessage ??
-    `${courseState.completedCourses.length} course${courseState.completedCourses.length === 1 ? "" : "s"} saved locally.`;
+    experienceState.persistenceMessage ??
+    `${courseState.completedCourses.length} course${courseState.completedCourses.length === 1 ? "" : "s"} and ${experienceState.experiences.length} experience${experienceState.experiences.length === 1 ? "" : "s"} saved locally.`;
 
   if (!careerGoal.selectedRoadmapId || !careerGoal.selectedEmployerId) {
     const goalPrompt = getCareerGoalAnnouncementText(careerGoal);
@@ -85,6 +121,313 @@ function escapeHtml(value: string): string {
     };
     return entities[character];
   });
+}
+
+function clearTranscript(): void {
+  transcriptController?.abort();
+  transcriptController = null;
+  transcriptCandidates = null;
+  transcriptSelectedIds.clear();
+  transcriptMessage = "";
+}
+
+function renderTranscriptReview(): string {
+  const completed = new Set(courseSelectionStore.getState().completedCourseIds);
+  return `
+    <section class="transcript-panel" aria-labelledby="transcript-title">
+      <h2 id="transcript-title">Review a synthetic transcript</h2>
+      <p class="transcript-privacy">Demo only: never upload a real transcript or personal information. The PDF is read in your browser; only course IDs you confirm are sent to the demo API. Demo data is shared and not private.</p>
+      <p><a href="/synthetic-transcript.pdf" download>Download the synthetic sample PDF</a></p>
+      <label class="transcript-picker-label" for="transcript-file">Choose a synthetic PDF (maximum 5 MB and 20 pages)</label>
+      <input id="transcript-file" data-focus-target="transcript-file" type="file" accept=".pdf,application/pdf" ${transcriptImporting ? "disabled" : ""} />
+      ${transcriptController ? `<p role="status">Reading synthetic PDF...</p><button type="button" class="text-button" data-discard-transcript>Cancel reading</button>` : ""}
+      ${transcriptMessage ? `<p class="transcript-message" role="status">${escapeHtml(transcriptMessage)}</p>` : ""}
+      ${transcriptCandidates ? `
+        <h3>Review extracted courses</h3>
+        <p>Nothing is saved until you select courses and confirm.</p>
+        ${transcriptCandidates.length ? `<ul class="transcript-candidate-list">
+          ${transcriptCandidates.map((candidate, index) => {
+            const id = candidate.courseId;
+            const alreadyAdded = id !== null && completed.has(id);
+            const selectable = candidate.status === "candidate" && id !== null && !alreadyAdded;
+            return `<li class="${selectable ? "transcript-candidate" : "transcript-excluded"}">
+              ${selectable ? `<label><input type="checkbox" data-transcript-course="${escapeHtml(id)}" data-focus-target="transcript-course-${index}" ${transcriptSelectedIds.has(id) ? "checked" : ""} ${transcriptImporting ? "disabled" : ""} /> ` : ""}
+              ${escapeHtml(candidate.code)} - ${escapeHtml(candidate.title)}${candidate.grade ? ` (${escapeHtml(candidate.grade)})` : ""}
+              ${selectable ? "</label>" : ` - ${escapeHtml(alreadyAdded ? "Already added" : candidate.reason ?? "Not eligible")}`}
+            </li>`;
+          }).join("")}
+        </ul>` : `<p>No course rows were recognized in this PDF.</p>`}
+        <div class="transcript-actions">
+          <button type="button" class="button button-secondary" data-confirm-transcript ${transcriptImporting || transcriptSelectedIds.size === 0 || courseSelectionStore.getState().isLoading ? "disabled" : ""}>${transcriptImporting ? "Saving courses..." : "Confirm selected courses"}</button>
+          <button type="button" class="text-button" data-discard-transcript ${transcriptImporting ? "disabled" : ""}>Discard preview</button>
+        </div>
+      ` : ""}
+    </section>
+  `;
+}
+
+function resetExperienceDraft(): void {
+  editingExperienceId = null;
+  experienceDraft = {
+    title: "",
+    type: "",
+    description: "",
+    portfolioUrl: "",
+    skillIds: [],
+  };
+  experienceErrors = {};
+}
+
+function clearExperienceFieldError(
+  field: keyof ExperienceValidationErrors,
+  control: HTMLElement,
+): void {
+  if (!experienceErrors[field]) {
+    return;
+  }
+
+  delete experienceErrors[field];
+  const errorId = `experience-${field}-error`;
+  root.querySelector(`#${errorId}`)?.remove();
+  control.removeAttribute("aria-invalid");
+  const describedBy = control
+    .getAttribute("aria-describedby")
+    ?.split(/\s+/)
+    .filter((id) => id !== errorId);
+  if (describedBy?.length) {
+    control.setAttribute("aria-describedby", describedBy.join(" "));
+  } else {
+    control.removeAttribute("aria-describedby");
+  }
+}
+
+function renderExperienceForm(): string {
+  const selectedSkillIds = new Set(experienceDraft.skillIds);
+  const availableSkills = skills.filter((skill) => !selectedSkillIds.has(skill.id));
+  const renderError = (field: keyof ExperienceValidationErrors) =>
+    experienceErrors[field]
+      ? `<p class="field-error" id="experience-${field}-error" role="alert">${escapeHtml(experienceErrors[field] ?? "")}</p>`
+      : "";
+  const describedBy = (field: keyof ExperienceValidationErrors, helpId?: string) =>
+    [helpId, experienceErrors[field] ? `experience-${field}-error` : ""]
+      .filter(Boolean)
+      .join(" ");
+
+  return `
+    <form id="experience-form" class="course-form" novalidate>
+      <div class="field">
+        <label for="experience-title">Project or experience name</label>
+        <input
+          id="experience-title"
+          data-focus-target="experience-title"
+          name="title"
+          type="text"
+          value="${escapeHtml(experienceDraft.title)}"
+          aria-required="true"
+          ${experienceErrors.title ? 'aria-invalid="true"' : ""}
+          ${describedBy("title") ? `aria-describedby="${describedBy("title")}"` : ""}
+        />
+        ${renderError("title")}
+      </div>
+
+      <div class="field">
+        <label for="experience-type">Type</label>
+        <select
+          id="experience-type"
+          data-focus-target="experience-type"
+          name="type"
+          aria-required="true"
+          ${experienceErrors.type ? 'aria-invalid="true"' : ""}
+          ${describedBy("type") ? `aria-describedby="${describedBy("type")}"` : ""}
+        >
+          <option value="">Select a type</option>
+          ${experienceTypes
+            .map(
+              (type) =>
+                `<option value="${escapeHtml(type)}" ${experienceDraft.type === type ? "selected" : ""}>${escapeHtml(type)}</option>`,
+            )
+            .join("")}
+        </select>
+        ${renderError("type")}
+      </div>
+
+      <div class="field">
+        <label for="experience-description">What did you build or do?</label>
+        <textarea
+          id="experience-description"
+          data-focus-target="experience-description"
+          name="description"
+          rows="3"
+        >${escapeHtml(experienceDraft.description)}</textarea>
+      </div>
+
+      <div class="field">
+        <label for="experience-portfolio-url">Repository or portfolio link · optional</label>
+        <input
+          id="experience-portfolio-url"
+          data-focus-target="experience-portfolio-url"
+          name="portfolioUrl"
+          type="url"
+          value="${escapeHtml(experienceDraft.portfolioUrl)}"
+          ${experienceErrors.portfolioUrl ? 'aria-invalid="true"' : ""}
+          ${describedBy("portfolioUrl", "experience-portfolio-help") ? `aria-describedby="${describedBy("portfolioUrl", "experience-portfolio-help")}"` : ""}
+        />
+        <p id="experience-portfolio-help" class="field-help">Add a valid http or https link, if available.</p>
+        ${renderError("portfolioUrl")}
+      </div>
+
+      <div class="field experience-skills-field">
+        <label for="experience-skill-select">Skills practiced</label>
+        <div class="skill-picker">
+          <select
+            id="experience-skill-select"
+            data-focus-target="experience-skill-select"
+            aria-required="true"
+            ${experienceErrors.skillIds ? 'aria-invalid="true"' : ""}
+            ${describedBy("skillIds") ? `aria-describedby="${describedBy("skillIds")}"` : ""}
+          >
+            <option value="">Select a supported skill</option>
+            ${availableSkills
+              .map(
+                (skill) =>
+                  `<option value="${escapeHtml(skill.id)}">${escapeHtml(skill.name)}</option>`,
+              )
+              .join("")}
+          </select>
+          <button class="text-button" type="button" data-add-experience-skill ${
+            availableSkills.length === 0 ? "disabled" : ""
+          }>Add skill</button>
+        </div>
+        ${
+          experienceDraft.skillIds.length > 0
+            ? `<ul class="skill-tags selected-experience-skills" aria-label="Selected skills">
+                ${experienceDraft.skillIds
+                  .map((skillId) => {
+                    const skill = skills.find((candidate) => candidate.id === skillId);
+                    return skill
+                      ? `<li>
+                          <span>${escapeHtml(skill.name)}</span>
+                          <button
+                            class="skill-remove-button"
+                            type="button"
+                            data-remove-experience-skill="${escapeHtml(skill.id)}"
+                            aria-label="Remove ${escapeHtml(skill.name)} skill"
+                          >×</button>
+                        </li>`
+                      : "";
+                  })
+                  .join("")}
+              </ul>`
+            : ""
+        }
+        ${renderError("skillIds")}
+      </div>
+
+      <div class="experience-form-actions">
+        <button class="button button-secondary" type="submit">
+          ${editingExperienceId ? "Save changes" : "Add project to list"}
+        </button>
+        ${
+          editingExperienceId
+            ? `<button class="text-button" type="button" data-cancel-experience-edit>Cancel edit</button>`
+            : ""
+        }
+      </div>
+    </form>
+  `;
+}
+
+function renderExperienceInventory(
+  experienceState: ReturnType<typeof experienceStore.getState>,
+): string {
+  if (experienceState.experiences.length === 0) {
+    return `<p class="mapped-empty">No projects or experiences added yet.</p>`;
+  }
+
+  return `
+    <ul class="selected-list">
+      ${experienceState.experiences
+        .map(
+          (experience) => `
+            <li class="selected-course experience-card">
+              <div class="selected-course-copy">
+                <h3>${escapeHtml(experience.title)}</h3>
+                <p>${escapeHtml(experience.type)} · <span class="self-reported-label">Self-reported</span></p>
+                ${
+                  experience.description
+                    ? `<p class="experience-description">${escapeHtml(experience.description)}</p>`
+                    : ""
+                }
+                ${
+                  experience.portfolioUrl
+                    ? `<p><a href="${escapeHtml(experience.portfolioUrl)}" target="_blank" rel="noopener noreferrer">Repository or portfolio</a></p>`
+                    : ""
+                }
+                <ul class="skill-tags" aria-label="Skills for ${escapeHtml(experience.title)}">
+                  ${experience.skillIds
+                    .map((skillId) => {
+                      const skill = skillsById.get(skillId);
+                      return skill ? `<li>${escapeHtml(skill.name)}</li>` : "";
+                    })
+                    .join("")}
+                </ul>
+              </div>
+              <div class="experience-item-actions">
+                <button
+                  class="text-button"
+                  type="button"
+                  data-edit-experience="${escapeHtml(experience.id)}"
+                  aria-label="Edit ${escapeHtml(experience.title)}"
+                >Edit</button>
+                <button
+                  class="text-button remove-button"
+                  type="button"
+                  data-remove-experience="${escapeHtml(experience.id)}"
+                  aria-label="Remove ${escapeHtml(experience.title)}"
+                >Remove</button>
+              </div>
+            </li>`,
+        )
+        .join("")}
+    </ul>
+  `;
+}
+
+function renderActivity(activity: ItineraryRecommendation, saved: boolean): string {
+  const itinerary = itineraryStore.getState();
+  const alreadySaved = itinerary.activities.some((item) => item.id === activity.id);
+  const actionId = itineraryRecommendations.findIndex((item) => item.id === activity.id);
+  const completed = itinerary.activities.find((item) => item.id === activity.id)?.completed ?? false;
+  const index = itinerary.activities.findIndex((item) => item.id === activity.id);
+  const next = itinerary.activities.find((item) => !item.completed);
+  return `<li class="itinerary-activity ${saved && completed ? "is-complete" : ""}">
+    <div><h3>${escapeHtml(activity.title)}</h3>
+      <p>${activityTypeLabels[activity.type]} · ${escapeHtml(skillsById.get(activity.skillId)?.name ?? activity.skillId)}</p>
+      ${saved ? `<p class="activity-status">${completed ? "Complete" : "Incomplete"}</p>` : ""}
+      ${saved && next?.id === activity.id ? `<p class="activity-status">Next activity</p>` : ""}
+      ${activity.url ? `<a href="${escapeHtml(activity.url)}" target="_blank" rel="noreferrer">Open resource<span class="sr-only"> for ${escapeHtml(activity.title)}</span></a>` : "<p>No resource link available.</p>"}
+    </div>
+    ${saved && itinerary.activities.length > 1 ? `<div class="activity-order-controls">
+      <button class="button button-secondary" type="button" data-move-activity="${escapeHtml(activity.id)}" data-direction="-1"
+        data-focus-target="earlier-activity-${actionId}" aria-label="Move ${escapeHtml(activity.title)} earlier"
+        ${itinerary.busy || index === 0 ? "disabled" : ""}>Move earlier</button>
+      <button class="button button-secondary" type="button" data-move-activity="${escapeHtml(activity.id)}" data-direction="1"
+        data-focus-target="later-activity-${actionId}" aria-label="Move ${escapeHtml(activity.title)} later"
+        ${itinerary.busy || index === itinerary.activities.length - 1 ? "disabled" : ""}>Move later</button>
+    </div>` : ""}
+    ${saved ? `<button class="button button-secondary" type="button"
+      data-complete-activity="${escapeHtml(activity.id)}" data-completed="${!completed}"
+      data-focus-target="complete-activity-${actionId}"
+      aria-label="Mark ${escapeHtml(activity.title)} ${completed ? "incomplete" : "complete"}"
+      ${itinerary.busy ? "disabled" : ""}>Mark ${completed ? "incomplete" : "complete"}</button>` : ""}
+    <button class="button button-secondary" type="button"
+      ${saved ? 'data-remove-activity' : 'data-save-activity'}="${escapeHtml(activity.id)}"
+      data-focus-target="${saved ? 'remove' : 'save'}-activity-${actionId}"
+      aria-label="${saved ? 'Remove' : 'Save'} ${escapeHtml(activity.title)}"
+      ${itinerary.busy || (!saved && (!itinerary.loaded || alreadySaved)) ? "disabled" : ""}>
+      ${saved ? "Remove" : alreadySaved ? "Saved" : "Save to itinerary"}
+    </button>
+  </li>`;
 }
 
 function render(focusTarget?: string): void {
@@ -113,9 +456,26 @@ function render(focusTarget?: string): void {
     return;
   }
 
+  const activePage = getActivePage();
+  const itinerary = itineraryStore.getState();
+  const pageHeading = {
+    dashboard: { title: "Your career itinerary", description: "Reopen the next steps you saved." },
+    "career-goal": {
+      title: "Choose your career goal",
+      description: "Choose a direction to compare your recorded skills against.",
+    },
+    courses: {
+      title: "Add what you already know",
+      description: "Add completed courses and review their suggested skills.",
+    },
+    "skill-review": {
+      title: "Review your skills",
+      description: "Compare recorded skills with your career goal.",
+    },
+  }[activePage];
   const state = courseSelectionStore.getState();
   const careerGoal = careerGoalStore.getState();
-  const startingPointLabel = careerGoal.selectedRoadmap?.name ?? "career";
+  const experienceState = experienceStore.getState();
   const selectedIds = new Set(state.completedCourseIds);
   const availableCourses = courses.filter((course) => !selectedIds.has(course.id));
   const normalizedQuery = searchQuery.trim().toLowerCase();
@@ -145,8 +505,13 @@ function render(focusTarget?: string): void {
     careerGoal.selectedRoadmap?.skillIds
       .map((skillId) => skillsById.get(skillId))
       .filter((skill): skill is NonNullable<typeof skill> => Boolean(skill)) ?? [];
-  const skillComparison = compareTargetSkills(
+  const recordedSkillIds = combineSkillIds(
     state.skills.map((skill) => skill.id),
+    experienceState.skills.map((skill) => skill.id),
+  );
+  const skillComparison = compareTargetSkills(recordedSkillIds, careerGoal.targetProfile?.skillIds ?? null);
+  const readiness = calculateReadiness(
+    recordedSkillIds,
     careerGoal.targetProfile?.skillIds ?? null,
   );
   recommendationStore.setMissingSkillIds(skillComparison.unmatchedTargetSkillIds);
@@ -187,8 +552,12 @@ function render(focusTarget?: string): void {
     <main class="app-shell" aria-labelledby="page-title">
       <header class="panel-heading">
         <div>
-          <h1 id="page-title">Add what you already know</h1>
-          <p>Build your ${escapeHtml(startingPointLabel)} starting point.</p>
+          <h1 id="page-title">${pageHeading.title}</h1>
+          <p>${
+            activePage === "courses" && activeEntryTab === "experience"
+              ? "Projects and experience count as practice, too."
+              : pageHeading.description
+          }</p>
         </div>
         <div class="session-controls">
           <span class="demo-badge">Local demo session</span>
@@ -196,18 +565,143 @@ function render(focusTarget?: string): void {
         </div>
       </header>
 
+      <nav class="page-navigation" aria-label="Main navigation">
+        <a href="#dashboard" data-focus-target="page-dashboard" ${activePage === "dashboard" ? 'aria-current="page"' : ""}>Dashboard</a>
+        <a
+          href="#career-goal"
+          data-focus-target="page-career-goal"
+          ${activePage === "career-goal" ? 'aria-current="page"' : ""}
+        >
+          Career goal
+        </a>
+        <a
+          href="#courses"
+          data-focus-target="page-courses"
+          ${activePage === "courses" ? 'aria-current="page"' : ""}
+        >
+          Courses
+        </a>
+        <a
+          href="#skill-review"
+          data-focus-target="page-skill-review"
+          ${activePage === "skill-review" ? 'aria-current="page"' : ""}
+        >
+          Skill review
+        </a>
+      </nav>
+
+      <section
+        class="career-goal feature-page"
+        aria-labelledby="career-goal-title"
+        ${activePage !== "career-goal" ? "hidden" : ""}
+      >
+        <div class="career-goal-heading">
+          <h2 id="career-goal-title">Choose your career goal</h2>
+          <p>Pick a roadmap and a Charlotte employer to define your target profile.</p>
+        </div>
+        <div class="goal-fields">
+          <div class="field">
+            <label for="career-roadmap">Career roadmap</label>
+            <select
+              id="career-roadmap"
+              data-focus-target="career-roadmap"
+              aria-describedby="career-goal-prompt"
+            >
+              <option value="">Select a roadmap</option>
+              ${careerRoadmaps
+                .map(
+                  (roadmap) => `
+                    <option
+                      value="${escapeHtml(roadmap.id)}"
+                      ${careerGoal.selectedRoadmapId === roadmap.id ? "selected" : ""}
+                    >
+                      ${escapeHtml(roadmap.name)}
+                    </option>`,
+                )
+                .join("")}
+            </select>
+          </div>
+          <div class="field">
+            <label for="career-employer">Charlotte employer</label>
+            <select
+              id="career-employer"
+              data-focus-target="career-employer"
+              aria-describedby="career-goal-prompt"
+            >
+              <option value="">Select an employer</option>
+              ${employerProfiles
+                .map(
+                  (employer) => `
+                    <option
+                      value="${escapeHtml(employer.id)}"
+                      ${careerGoal.selectedEmployerId === employer.id ? "selected" : ""}
+                    >
+                      ${escapeHtml(employer.name)}
+                    </option>`,
+                )
+                .join("")}
+            </select>
+          </div>
+        </div>
+        ${
+          careerGoalPrompt
+            ? `<p id="career-goal-prompt" class="goal-prompt" role="status">${escapeHtml(careerGoalPrompt)}</p>`
+            : `<p id="career-goal-prompt" class="sr-only" role="status">Career goal selected.</p>`
+        }
+        ${
+          careerGoal.targetProfile && careerGoal.selectedRoadmap && careerGoal.selectedEmployer
+            ? `<div class="goal-summary" aria-live="polite">
+                <p class="goal-summary-label">Current goal</p>
+                <h3>${escapeHtml(careerGoal.selectedRoadmap.name)} · ${escapeHtml(careerGoal.selectedEmployer.name)}</h3>
+                <p class="goal-employer-details">
+                  ${escapeHtml(careerGoal.selectedEmployer.industry)} · ${escapeHtml(careerGoal.selectedEmployer.location)}
+                </p>
+                <h4>Roadmap skill targets</h4>
+                ${
+                  targetSkills.length > 0
+                    ? `<ul class="skill-tags goal-skill-tags" aria-label="Target skills for ${escapeHtml(careerGoal.selectedRoadmap.name)}">
+                        ${targetSkills.map((skill) => `<li>${escapeHtml(skill.name)}</li>`).join("")}
+                      </ul>`
+                    : `<p class="goal-prompt">No target skills are currently mapped to this roadmap.</p>`
+                }
+              </div>`
+            : ""
+        }
+        ${
+          careerGoal.targetProfile
+            ? `<p class="goal-status" aria-live="polite">${escapeHtml(getCareerGoalAnnouncementText(careerGoal))}</p>`
+            : ""
+        }
+        <p class="goal-demo-note">
+          Employer profiles and target skill mappings are illustrative local-demo data.
+        </p>
+      </section>
+
+      <section
+        class="course-workflow feature-page"
+        aria-label="Add completed courses"
+        ${activePage !== "courses" ? "hidden" : ""}
+      >
       <nav class="entry-tabs" aria-label="Experience type">
-        <button class="entry-tab is-active" type="button" aria-current="page">Course</button>
         <button
-          class="entry-tab"
+          class="entry-tab ${activeEntryTab === "course" ? "is-active" : ""}"
           type="button"
-          disabled
-          aria-label="Project or experience entry is not included in this demo"
+          data-entry-tab="course"
+          ${activeEntryTab === "course" ? 'aria-current="page"' : ""}
+        >Course</button>
+        <button
+          class="entry-tab ${activeEntryTab === "experience" ? "is-active" : ""}"
+          type="button"
+          data-entry-tab="experience"
+          ${activeEntryTab === "experience" ? 'aria-current="page"' : ""}
         >
           Project or experience
         </button>
       </nav>
 
+      ${
+        activeEntryTab === "course"
+          ? `
       <form id="course-form" class="course-form">
         <div class="field search-field">
           <label for="course-search">Search by course code or name</label>
@@ -295,11 +789,13 @@ function render(focusTarget?: string): void {
         }
 
         <button class="button button-secondary add-button" type="submit" ${
-          draftCourse ? "" : "disabled"
+          draftCourse && !transcriptImporting ? "" : "disabled"
         }>
           Add course to list
         </button>
       </form>
+
+      ${renderTranscriptReview()}
 
       <section class="added-items" aria-labelledby="added-title">
         <h2 id="added-title">Added items · ${state.completedCourses.length}</h2>
@@ -324,6 +820,7 @@ function render(focusTarget?: string): void {
                           type="button"
                           data-remove-course="${escapeHtml(course.id)}"
                           aria-label="Remove ${escapeHtml(course.code)} — ${escapeHtml(course.title)}"
+                          ${transcriptImporting ? "disabled" : ""}
                         >
                           Remove
                         </button>
@@ -346,119 +843,54 @@ function render(focusTarget?: string): void {
               : `<p class="mapped-empty">No courses selected yet. Add a supported course to see its mapped skills.</p>`
         }
       </section>
-
-      <section class="career-goal" aria-labelledby="career-goal-title">
-        <div class="career-goal-heading">
-          <h2 id="career-goal-title">Choose your career goal</h2>
-          <p>Pick a roadmap and a Charlotte employer to define your target profile.</p>
-        </div>
-        <div class="goal-fields">
-          <div class="field">
-            <label for="career-roadmap">Career roadmap</label>
-            <select
-              id="career-roadmap"
-              data-focus-target="career-roadmap"
-              aria-describedby="career-goal-prompt"
-            >
-              <option value="">Select a roadmap</option>
-              ${careerRoadmaps
-                .map(
-                  (roadmap) => `
-                    <option
-                      value="${escapeHtml(roadmap.id)}"
-                      ${careerGoal.selectedRoadmapId === roadmap.id ? "selected" : ""}
-                    >
-                      ${escapeHtml(roadmap.name)}
-                    </option>`,
-                )
-                .join("")}
-            </select>
-          </div>
-          <div class="field">
-            <label for="career-employer">Charlotte employer</label>
-            <select
-              id="career-employer"
-              data-focus-target="career-employer"
-              aria-describedby="career-goal-prompt"
-            >
-              <option value="">Select an employer</option>
-              ${employerProfiles
-                .map(
-                  (employer) => `
-                    <option
-                      value="${escapeHtml(employer.id)}"
-                      ${careerGoal.selectedEmployerId === employer.id ? "selected" : ""}
-                    >
-                      ${escapeHtml(employer.name)}
-                    </option>`,
-                )
-                .join("")}
-            </select>
-          </div>
-        </div>
-        ${
-          careerGoalPrompt
-            ? `<p id="career-goal-prompt" class="goal-prompt" role="status">${escapeHtml(careerGoalPrompt)}</p>`
-            : `<p id="career-goal-prompt" class="sr-only" role="status">Career goal selected.</p>`
-        }
-        ${
-          careerGoal.targetProfile && careerGoal.selectedRoadmap && careerGoal.selectedEmployer
-            ? `<div class="goal-summary" aria-live="polite">
-                <p class="goal-summary-label">Current goal</p>
-                <h3>${escapeHtml(careerGoal.selectedRoadmap.name)} · ${escapeHtml(careerGoal.selectedEmployer.name)}</h3>
-                <p class="goal-employer-details">
-                  ${escapeHtml(careerGoal.selectedEmployer.industry)} · ${escapeHtml(careerGoal.selectedEmployer.location)}
-                </p>
-                <h4>Roadmap skill targets</h4>
-                ${
-                  targetSkills.length > 0
-                    ? `<ul class="skill-tags goal-skill-tags" aria-label="Target skills for ${escapeHtml(careerGoal.selectedRoadmap.name)}">
-                        ${targetSkills.map((skill) => `<li>${escapeHtml(skill.name)}</li>`).join("")}
-                      </ul>`
-                    : `<p class="goal-prompt">No target skills are currently mapped to this roadmap.</p>`
-                }
-              </div>`
-            : ""
-        }
-          ${
-            careerGoal.targetProfile
-              ? `<p class="goal-status" aria-live="polite">${escapeHtml(getCareerGoalAnnouncementText(careerGoal))}</p>`
-              : ""
-          }
-        <p class="goal-demo-note">
-          Employer profiles and target skill mappings are illustrative local-demo data.
-        </p>
+          `
+          : `
+      ${renderExperienceForm()}
+      <section class="added-items" aria-labelledby="experience-added-title">
+        <h2 id="experience-added-title">Added items · ${experienceState.experiences.length}</h2>
+        ${renderExperienceInventory(experienceState)}
+      </section>
+      <p class="disclaimer">
+        Your description and selected skills are self-reported. A portfolio link provides context, not automatic skill verification.
+      </p>
+          `
+      }
       </section>
 
+      <section
+        class="skill-review-workflow feature-page"
+        aria-label="Skill comparison and recommendations"
+        ${activePage !== "skill-review" ? "hidden" : ""}
+      >
       <section class="skill-gap" aria-labelledby="skill-gap-title" aria-live="polite">
         <h2 id="skill-gap-title">Compare your skills with your goal</h2>
         ${
           skillComparison.status === "missing-goal"
-            ? `<p class="goal-prompt">Choose a career roadmap and employer to see how recorded course skills compare.</p>`
+            ? `<p class="goal-prompt">Choose a career roadmap and employer to compare your recorded skills.</p>`
             : skillComparison.status === "empty-target"
               ? `<p class="goal-prompt">This career goal has no target skills to compare yet.</p>`
               : `
                 <p class="skill-gap-note">
-                  Course mappings show possible exposure only. A target skill not recorded here does not mean you lack it.
+                  Course mappings and self-reported experience show possible exposure only. A target skill not recorded here does not mean you lack it.
                 </p>
                 <div class="skill-gap-group">
                   <h3>Matches · ${skillComparison.matchedSkillIds.length}</h3>
                   ${
                     skillComparison.matchedSkillIds.length > 0
-                      ? `<ul class="skill-tags" aria-label="Target skills matched by recorded courses">
+                      ? `<ul class="skill-tags" aria-label="Target skills matched by recorded skills">
                           ${getSkillNames(skillComparison.matchedSkillIds).map((name) => `<li>${escapeHtml(name)}</li>`).join("")}
                         </ul>`
-                      : `<p class="mapped-empty">No target skills match the currently recorded course skills.</p>`
+                      : `<p class="mapped-empty">No target skills match the currently recorded skills.</p>`
                   }
                 </div>
                 <div class="skill-gap-group">
-                  <h3>Not recorded from courses · ${skillComparison.unmatchedTargetSkillIds.length}</h3>
+                  <h3>Not recorded · ${skillComparison.unmatchedTargetSkillIds.length}</h3>
                   ${
                     skillComparison.unmatchedTargetSkillIds.length > 0
-                      ? `<ul class="skill-tags goal-skill-tags" aria-label="Target skills not recorded from courses">
+                      ? `<ul class="skill-tags goal-skill-tags" aria-label="Target skills not recorded">
                           ${getSkillNames(skillComparison.unmatchedTargetSkillIds).map((name) => `<li>${escapeHtml(name)}</li>`).join("")}
                         </ul>`
-                      : `<p class="mapped-empty">Every target skill is represented in the current course mappings.</p>`
+                      : `<p class="mapped-empty">Every target skill is represented in the current recorded skills.</p>`
                   }
                 </div>
               `
@@ -486,42 +918,11 @@ function render(focusTarget?: string): void {
               ${
                 selectedRecommendation
                   ? `
-                    <div class="recommendation-panel">
-                      <div class="recommendation-group">
-                        <h3>UNC Charlotte electives</h3>
-                        ${
-                          selectedRecommendation.electives.length > 0
-                            ? `<ul class="skill-tags">
-                                ${selectedRecommendation.electives
-                                  .map(
-                                    (course) => `
-                                      <li>
-                                        <a href="${escapeHtml(course.url)}" target="_blank" rel="noreferrer">${escapeHtml(course.code)} — ${escapeHtml(course.title)}</a>
-                                      </li>`,
-                                  )
-                                  .join("")}
-                              </ul>`
-                            : `<p class="mapped-empty">No UNC Charlotte electives are available for this skill yet.</p>`
-                        }
-                      </div>
-                      <div class="recommendation-group">
-                        <h3>Practice resources</h3>
-                        ${
-                          selectedRecommendation.resources.length > 0
-                            ? `<ul class="skill-tags goal-skill-tags">
-                                ${selectedRecommendation.resources
-                                  .map(
-                                    (resource) => `
-                                      <li>
-                                        <a href="${escapeHtml(resource.url)}" target="_blank" rel="noreferrer">${escapeHtml(resource.title)}</a>
-                                      </li>`,
-                                  )
-                                  .join("")}
-                              </ul>`
-                            : `<p class="mapped-empty">No practice resources are available for this selected skill yet.</p>`
-                        }
-                      </div>
-                    </div>
+                    <p>Illustrative course and project suggestions. Check current catalog availability and prerequisites.</p>
+                    <ul class="itinerary-list">
+                      ${itineraryRecommendations.filter((activity) => activity.skillId === selectedMissingSkillId)
+                        .map((activity) => renderActivity(activity, false)).join("")}
+                    </ul>
                   `
                   : `<p class="mapped-empty">No course or resource is available for this selected skill.</p>`
               }
@@ -536,7 +937,37 @@ function render(focusTarget?: string): void {
             `
             : ""
       }
+      </section>
 
+      <section class="feature-page readiness-summary" aria-labelledby="readiness-title" ${activePage !== "dashboard" ? "hidden" : ""}>
+        <h2 id="readiness-title">Career readiness · recorded skill coverage</h2>
+        ${careerGoal.targetProfile ? `<p>Selected goal: ${escapeHtml(careerGoal.selectedRoadmap?.name ?? "")} · ${escapeHtml(careerGoal.selectedEmployer?.name ?? "")}</p>` : ""}
+        ${state.isLoading ? `<p role="status">Loading recorded skills before calculating your score…</p>`
+          : state.persistenceMessage ? `<p role="status">Readiness is unavailable because recorded courses could not be confirmed. Check that the API and database are running, then refresh.</p>`
+          : readiness.status === "missing-goal" ? `<p>Choose a career roadmap and employer to see your readiness score. <a href="#career-goal">Choose your goal</a></p>`
+          : readiness.status === "empty-target" ? `<p>This goal has no target skills yet. Choose another roadmap to see a readiness score. <a href="#career-goal">Change your goal</a></p>`
+          : `<div aria-live="polite">
+              <p class="readiness-score">${readiness.percent}%</p>
+              <meter min="0" max="100" value="${readiness.percent}" aria-label="Recorded target-skill coverage">${readiness.percent}%</meter>
+              <p>${readiness.matchedCount} of ${readiness.targetCount} distinct target skills matched.</p>
+            </div>`}
+        <p>Score = distinct matched target skills ÷ distinct target skills × 100, rounded to a whole percent. Repeated evidence counts once.</p>
+        <p>This measures recorded skill coverage, not verified mastery or hiring probability. Self-reported itinerary completion does not increase this score.</p>
+        <a href="#skill-review">Review matched and unmatched skills</a>
+      </section>
+      <section class="feature-page" aria-labelledby="itinerary-title" ${activePage !== "dashboard" ? "hidden" : ""}>
+        <h2 id="itinerary-title">Saved activities · ${itinerary.activities.length}</h2>
+        ${itinerary.loaded ? `<p class="itinerary-progress">${itinerary.completedCount} of ${itinerary.activities.length} activities complete</p>` : ""}
+        <p>Completion is self-reported. It does not verify skill mastery or award a quest badge.</p>
+        <p>Saved for the demo student in the database. This prototype uses a shared demo account.</p>
+        ${itinerary.activities.length ? `<ul class="itinerary-list">${itinerary.activities.map((activity) => renderActivity(activity, true)).join("")}</ul>`
+          : `<p>${itinerary.busy ? "Loading saved activities…" : itinerary.loaded ? "No saved activities yet. Choose a recommendation in Skill review to start your itinerary." : "Load your itinerary to see saved activities."}</p>`}
+        <a href="#skill-review">Find recommendations</a>
+      </section>
+      <div class="itinerary-feedback">
+        <p role="status" aria-live="polite">${escapeHtml(itinerary.message ?? "")}</p>
+        ${itinerary.failed || !itinerary.loaded ? `<button class="button button-secondary reload-itinerary" data-focus-target="reload-itinerary" type="button" ${itinerary.busy ? "disabled" : ""}>Reload itinerary</button>` : ""}
+      </div>
       <button class="button button-primary save-button" type="button">
         Save and continue →
       </button>
@@ -545,7 +976,7 @@ function render(focusTarget?: string): void {
         Coursework suggests exposure, not verified mastery. Course availability and
         requirements must be checked in the official catalog.
       </p>
-      ${[session.message, state.persistenceMessage, careerGoal.persistenceMessage]
+      ${[session.message, state.persistenceMessage, experienceState.persistenceMessage, careerGoal.persistenceMessage]
         .filter((message): message is string => message !== null)
         .map((message) => `<p class="storage-message" role="status">${escapeHtml(message)}</p>`)
         .join("")}
@@ -559,6 +990,9 @@ function render(focusTarget?: string): void {
     nextFocus?.focus();
     if (
       nextFocus instanceof HTMLInputElement &&
+      ["text", "search", "url", "tel", "password"].includes(nextFocus.type) &&
+      activeElement instanceof HTMLElement &&
+      activeElement.dataset.focusTarget === activeFocusTarget &&
       selectionStart !== null &&
       selectionEnd !== null
     ) {
@@ -566,11 +1000,112 @@ function render(focusTarget?: string): void {
     }
   }
 
+  root.querySelectorAll<HTMLButtonElement>("[data-entry-tab]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const tab = button.dataset.entryTab;
+      if (tab === "course" || tab === "experience") {
+        if (tab !== "course") clearTranscript();
+        activeEntryTab = tab;
+        render();
+      }
+    });
+  });
+
+  root.querySelector<HTMLButtonElement>(".reload-itinerary")?.addEventListener("click", () => {
+    void itineraryStore.load();
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-complete-activity]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const id = button.dataset.completeActivity;
+      if (!id) return;
+      await itineraryStore.setCompleted(id, button.dataset.completed === "true");
+      render(button.dataset.focusTarget);
+      announce(itineraryStore.getState().message ?? "Itinerary updated.");
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-move-activity]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const id = button.dataset.moveActivity;
+      if (!id) return;
+      await itineraryStore.move(id, button.dataset.direction === "-1" ? -1 : 1);
+      // The move button may now be disabled at a boundary; keep focus on this activity.
+      render(`complete-activity-${itineraryRecommendations.findIndex((activity) => activity.id === id)}`);
+      announce(itineraryStore.getState().message ?? "Itinerary updated.");
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-save-activity], [data-remove-activity]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const saveId = button.dataset.saveActivity;
+      if (saveId) await itineraryStore.add(saveId);
+      else if (button.dataset.removeActivity) await itineraryStore.remove(button.dataset.removeActivity);
+      render(saveId ? "recommendation-skill" : "page-dashboard");
+      announce(itineraryStore.getState().message ?? "Itinerary updated.");
+    });
+  });
+
   const searchInput = root.querySelector<HTMLInputElement>("#course-search");
   searchInput?.addEventListener("input", () => {
     searchQuery = searchInput.value;
     draftCourseId = "";
     render("course-search");
+  });
+
+  root.querySelector<HTMLInputElement>("#transcript-file")?.addEventListener("change", async (event) => {
+    const input = event.currentTarget;
+    if (!(input instanceof HTMLInputElement) || !input.files?.[0]) return;
+    const file = input.files[0];
+    clearTranscript();
+    const controller = new AbortController();
+    transcriptController = controller;
+    render();
+    try {
+      const candidates = await parseTranscriptPdf(file, courses, controller.signal);
+      if (transcriptController !== controller) return;
+      transcriptCandidates = candidates;
+      transcriptMessage = "Review the extracted courses before confirming.";
+    } catch (error) {
+      if (transcriptController !== controller) return;
+      transcriptMessage = error instanceof Error ? error.message : "The PDF could not be read.";
+    } finally {
+      if (transcriptController === controller) {
+        transcriptController = null;
+        render("transcript-file");
+      }
+    }
+  });
+
+  root.querySelectorAll<HTMLInputElement>("[data-transcript-course]").forEach((input) => {
+    input.addEventListener("change", () => {
+      const id = input.dataset.transcriptCourse;
+      if (!id) return;
+      if (input.checked) transcriptSelectedIds.add(id);
+      else transcriptSelectedIds.delete(id);
+      render(input.dataset.focusTarget);
+    });
+  });
+
+  root.querySelector<HTMLButtonElement>("[data-discard-transcript]")?.addEventListener("click", () => {
+    clearTranscript();
+    render("transcript-file");
+    announce("Transcript preview discarded.");
+  });
+
+  root.querySelector<HTMLButtonElement>("[data-confirm-transcript]")?.addEventListener("click", async () => {
+    if (transcriptImporting || transcriptSelectedIds.size === 0) return;
+    transcriptImporting = true;
+    transcriptMessage = "";
+    render();
+    const result = await courseSelectionStore.addCourses([...transcriptSelectedIds]);
+    transcriptImporting = false;
+    for (const id of result.addedIds) transcriptSelectedIds.delete(id);
+    if (result.error) {
+      transcriptMessage = `${result.addedIds.length} course${result.addedIds.length === 1 ? "" : "s"} saved before an error: ${result.error} Review the remaining selections and retry.`;
+    } else {
+      clearTranscript();
+      transcriptMessage = `${result.addedIds.length} course${result.addedIds.length === 1 ? "" : "s"} saved.`;
+    }
+    render("transcript-file");
+    announce(transcriptMessage);
   });
 
   root.querySelectorAll<HTMLButtonElement>("[data-select-course]").forEach((button) => {
@@ -595,6 +1130,141 @@ function render(focusTarget?: string): void {
     courseSelectionStore.addCourse(course.id);
     announce(`Added ${course.code} — ${course.title}.`);
   });
+
+  const experienceTitle = root.querySelector<HTMLInputElement>("#experience-title");
+  experienceTitle?.addEventListener("input", () => {
+    experienceDraft.title = experienceTitle.value;
+    clearExperienceFieldError("title", experienceTitle);
+  });
+  const experienceType = root.querySelector<HTMLSelectElement>("#experience-type");
+  experienceType?.addEventListener("change", () => {
+    experienceDraft.type = experienceType.value;
+    clearExperienceFieldError("type", experienceType);
+  });
+  const experienceDescription = root.querySelector<HTMLTextAreaElement>(
+    "#experience-description",
+  );
+  experienceDescription?.addEventListener("input", () => {
+    experienceDraft.description = experienceDescription.value;
+  });
+  const experiencePortfolioUrl = root.querySelector<HTMLInputElement>(
+    "#experience-portfolio-url",
+  );
+  experiencePortfolioUrl?.addEventListener("input", () => {
+    experienceDraft.portfolioUrl = experiencePortfolioUrl.value;
+    clearExperienceFieldError("portfolioUrl", experiencePortfolioUrl);
+  });
+
+  root.querySelector<HTMLButtonElement>("[data-add-experience-skill]")?.addEventListener(
+    "click",
+    () => {
+      const select = root.querySelector<HTMLSelectElement>("#experience-skill-select");
+      const skillId = select?.value;
+      if (!select || !skillId || experienceDraft.skillIds.includes(skillId)) {
+        return;
+      }
+
+      experienceDraft.skillIds = [...experienceDraft.skillIds, skillId];
+      clearExperienceFieldError("skillIds", select);
+      render("experience-skill-select");
+    },
+  );
+
+  root.querySelectorAll<HTMLButtonElement>("[data-remove-experience-skill]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const skillId = button.dataset.removeExperienceSkill;
+      const select = root.querySelector<HTMLSelectElement>("#experience-skill-select");
+      if (skillId) {
+        experienceDraft.skillIds = experienceDraft.skillIds.filter((id) => id !== skillId);
+        if (select) {
+          clearExperienceFieldError("skillIds", select);
+        }
+        render("experience-skill-select");
+      }
+    });
+  });
+
+  root.querySelector<HTMLFormElement>("#experience-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    experienceErrors = validateExperience(experienceDraft);
+    if (Object.keys(experienceErrors).length > 0) {
+      const firstInvalidField: Record<keyof ExperienceValidationErrors, string> = {
+        title: "experience-title",
+        type: "experience-type",
+        skillIds: "experience-skill-select",
+        portfolioUrl: "experience-portfolio-url",
+      };
+      const firstInvalidKey = (
+        ["title", "type", "skillIds", "portfolioUrl"] as const
+      ).find((field) => experienceErrors[field]);
+      render(firstInvalidKey ? firstInvalidField[firstInvalidKey] : "experience-title");
+      return;
+    }
+
+    const experienceId = editingExperienceId;
+    const title = experienceDraft.title.trim();
+    const submittedExperience: ExperienceInput = {
+      ...experienceDraft,
+      skillIds: [...experienceDraft.skillIds],
+    };
+    resetExperienceDraft();
+    if (experienceId) {
+      experienceStore.updateExperience(experienceId, submittedExperience);
+      announce(`Updated ${title}.`);
+    } else {
+      experienceStore.addExperience(submittedExperience);
+      announce(`Added ${title} as a self-reported experience.`);
+    }
+  });
+
+  root.querySelectorAll<HTMLButtonElement>("[data-edit-experience]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const experience = experienceStore
+        .getState()
+        .experiences.find((entry) => entry.id === button.dataset.editExperience);
+      if (!experience) {
+        return;
+      }
+
+      editingExperienceId = experience.id;
+      activeEntryTab = "experience";
+      experienceDraft = {
+        title: experience.title,
+        type: experience.type,
+        description: experience.description,
+        portfolioUrl: experience.portfolioUrl ?? "",
+        skillIds: [...experience.skillIds],
+      };
+      experienceErrors = {};
+      render("experience-title");
+    });
+  });
+
+  root.querySelectorAll<HTMLButtonElement>("[data-remove-experience]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const experienceId = button.dataset.removeExperience;
+      const experience = experienceStore
+        .getState()
+        .experiences.find((entry) => entry.id === experienceId);
+      if (!experienceId || !experience) {
+        return;
+      }
+
+      if (editingExperienceId === experienceId) {
+        resetExperienceDraft();
+      }
+      experienceStore.removeExperience(experienceId);
+      announce(`Removed ${experience.title}.`);
+    });
+  });
+
+  root.querySelector<HTMLButtonElement>("[data-cancel-experience-edit]")?.addEventListener(
+    "click",
+    () => {
+      resetExperienceDraft();
+      render("experience-title");
+    },
+  );
 
   root.querySelector<HTMLSelectElement>("#recommendation-skill")?.addEventListener("change", (event) => {
     const select = event.currentTarget;
@@ -648,11 +1318,19 @@ function render(focusTarget?: string): void {
   });
 
   root.querySelector<HTMLButtonElement>(".sign-out-button")?.addEventListener("click", () => {
+    clearTranscript();
     demoSessionStore.signOut();
   });
 }
 
+itineraryStore.subscribe(() => render());
+void itineraryStore.load();
 courseSelectionStore.subscribe(() => render("course-search"));
+experienceStore.subscribe(() => render());
 careerGoalStore.subscribe(() => render());
 demoSessionStore.subscribe(() => render());
+window.addEventListener("hashchange", () => {
+  if (getActivePage() !== "courses") clearTranscript();
+  render();
+});
 render();

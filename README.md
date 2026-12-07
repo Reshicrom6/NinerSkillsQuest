@@ -16,27 +16,82 @@ npm run dev
 
 Vite prints a local URL after the development server starts.
 
+For PostgreSQL and Prisma installation, local database creation, migrations,
+seeding, and teammate setup, see
+[docs/database-setup.md](./docs/database-setup.md).
+
+To run the database-backed course workflow, start `npm run dev:api` in one
+terminal and `npm run dev` in another.
+
 ## Commands
 
 ```sh
 npm run build
 npm test
+npm run lint
 ```
 
-## Sprint 1 verification
-
-The Sprint 1 implementation covers completed-course entry and career-goal
-selection. Run the following commands from a fresh checkout to verify the
-submission:
+The API/database integration test uses a PostgreSQL test database configured
+with `DATABASE_URL_TEST`:
 
 ```sh
-npm install
-npm test
-npm run build
+npm run test:db
 ```
 
-The automated suite currently passes 27 tests across 5 test files, and the
-production build completes successfully with TypeScript checking enabled.
+The test uses a temporary student and removes it during cleanup. Point
+`DATABASE_URL_TEST` at a test database, not a shared or production database.
+
+Issue #13 verification: 50 unit tests pass across 10 files; the itinerary HTTP
+adapter test, lint, and the TypeScript/Vite production build pass. The expanded
+PostgreSQL integration test requires a migrated, seeded test database.
+
+## Saved career itinerary (issue #9)
+
+Configure `DATABASE_URL` for your development database, then apply the new
+itinerary migration and seed the recommendations:
+
+```sh
+npm run db:generate
+npm run db:migrate:deploy
+npm run db:seed
+```
+
+Start the API and Vite as described above. Start the demo, choose a career goal,
+and open **Skill review**. Save a suggested course, project, or practice resource
+using **Save to itinerary**. Open **Dashboard** to see its name, type, skill,
+resource link, and **Remove** button. Saved activities reopen after refresh and
+returning to the dashboard, independently of changes to your goal or courses.
+Saving is immediate; **Save and continue** is not needed for itinerary activities.
+Failures show retry instructions and **Reload itinerary** when needed.
+
+On the Dashboard, use **Mark complete** or **Mark incomplete** on any saved
+activity. Its text status and the completed/total count update after the save
+succeeds and persist when you return or refresh. Completion is self-reported;
+it does not award XP, a verified badge, or recorded skill mastery. Existing and
+newly saved activities start incomplete. See the
+[issue #15 review notes](./docs/issue_details/issue-15-test-results.md).
+
+Use **Move earlier** / **Move later** to prioritize saved activities. The first
+incomplete activity in your chosen order is labeled **Next activity**. Order
+saves immediately and survives refresh; a failed save restores the previous
+order. See the [issue #14 review notes](./docs/issue_details/issue-14-test-results.md).
+
+The Dashboard also shows career readiness as recorded skill coverage for the
+selected roadmap and employer: distinct matched target skills divided by
+distinct target skills, rounded to a whole percent. It explains the counts and
+formula and updates when recorded courses, experiences, or the goal change. Missing goals,
+empty targets, and unavailable course data show guidance. This score is not a
+hiring probability or verified mastery. See the
+[issue #13 review notes](./docs/issue_details/issue-13-test-results.md).
+
+The itinerary uses the API's existing fixed demo student. Storage is scoped by
+student ID on the server; authenticated account selection remains future work.
+Project suggestions are illustrative adapters while project recommendations are
+developed separately. Project links open supporting learning material.
+
+Run `npm run test:itinerary` for the HTTP tests with an in-memory database adapter.
+See [issue #9 review and verification](./docs/issue_details/issue-9-test-results.md)
+for acceptance coverage, database testing, and the manual review checklist.
 
 ## Usage
 
@@ -46,17 +101,16 @@ only. Sign out to return to the start screen; course and goal data remain in
 this browser and are not isolated by a real account.
 
 Search the supported demo courses by code or title, choose a result, and select
-**Add course**. Remove individual selections at any time. Mapped skills update
-immediately, are deduplicated across selected courses, and are derived from
-course IDs saved in browser `localStorage`. If browser storage is unavailable or
-saved data is invalid, the app displays a message and keeps selections usable for
-the current session. The search field, course selector, add button, and labeled
-remove buttons work with the keyboard; course and skill updates are announced to
-assistive technology. Choose a career roadmap and one of the generic Charlotte
-employer profiles in the career goal section. The demo roadmaps are Backend
-Developer and Full-stack Developer; the current goal and roadmap skill
-targets update immediately and persist in `localStorage`. The roadmap and
-employer selectors are keyboard accessible. With a complete goal, the skill
+**Add course**. Remove individual selections at any time. With the API and
+PostgreSQL running, completed courses persist through the Prisma API and mapped
+skills are derived from their course relationships. API/database errors are
+shown in the interface. The search field, course selector, add button, and
+labeled remove buttons work with the keyboard; course and skill updates are
+announced to assistive technology. Choose a career roadmap and one of the
+generic Charlotte employer profiles in the career goal section. The demo
+roadmaps are Backend Developer and Full-stack Developer; the current goal and
+roadmap skill targets update immediately and persist in `localStorage`. The
+roadmap and employer selectors are keyboard accessible. With a complete goal, the skill
 comparison separates course-mapped target matches from targets not recorded by
 the current course list. Unmatched targets are not treated as proof of missing
 ability. A target skill not recorded by courses can be selected to see a
@@ -68,8 +122,10 @@ course candidates and confirm them before import; only confirmed supported
 course IDs are saved.
 
 The course-entry screen follows the supplied Figma course panel. The project or
-experience tab and in-progress status are shown only as disabled visual context;
-this feature handles completed courses only.
+experience tab supports adding, viewing, editing, and removing self-reported
+entries. Their supported skills are combined with course skills in Skill
+Review. Project and experience entries are saved in browser `localStorage`, not
+in PostgreSQL.
 
 ## Assignment evidence
 
@@ -99,10 +155,13 @@ The course catalog and mappings are illustrative, not official catalog data.
 Coursework suggestions are not verified mastery, and roadmap skill targets and
 employer profiles are fictional demo data, not verified hiring requirements or
 employer endorsements. The demo session does not authenticate users or isolate
-one student's data from another. Transcript upload and backend services are not
-included. Transcript parsing supports only the bundled synthetic sample format;
-do not upload a real transcript or personal information. Cancel or discard a
-transcript preview before confirmation to leave saved coursework unchanged.
+one student's data from another. The course API uses a fixed demo student; it
+is not suitable for real student data. Career-goal persistence remains
+browser-local. Transcript parsing supports only the synthetic sample format;
+do not upload a real transcript or personal information. The PDF is read in
+the browser, and only selected course IDs are sent to the shared demo API
+after confirmation. Discarding a preview does not save coursework; if saving
+some courses fails, the preview reports which operation failed and can be retried.
 
 ## AI-use disclosure
 

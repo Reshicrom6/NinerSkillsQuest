@@ -21,5 +21,5 @@ course list. The initial preview did not change saved coursework.
 
 This is a local synthetic demo; it does not read a real student transcript
 format. The file is parsed in the browser, and only confirmed supported course
-IDs are written to the existing browser course list. Review the privacy
+IDs are sent to the shared demo course API. Review the privacy
 behavior and disclosure in issue #7 before using real student information.

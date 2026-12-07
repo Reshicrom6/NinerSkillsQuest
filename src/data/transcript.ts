@@ -26,7 +26,7 @@ export function parseTranscriptText(
     const nextMatch = matches[index + 1];
     const rowEnd = nextMatch?.index ?? text.length;
     const remainder = text.slice((match.index ?? 0) + match[0].length, rowEnd).trim();
-    const gradeMatch = remainder.match(/\b(A|B|C|D|F|P|CR|S|IP|I|W)\b/i);
+    const gradeMatch = remainder.match(/\b(A|B|C|D|F|P|CR|S|IP|I|W)\s*$/i);
     const grade = gradeMatch?.[1].toUpperCase() ?? null;
     const title = (gradeMatch ? remainder.slice(0, gradeMatch.index) : remainder).trim();
     const course = catalog.find((item) => item.code.toUpperCase() === code);
@@ -96,15 +96,13 @@ export async function parseTranscriptPdf(
   const bytes = new Uint8Array(await file.arrayBuffer());
   let loadingTask: ReturnType<typeof pdfjsLib.getDocument> | null = null;
   let destroyPromise: Promise<void> | null = null;
-  let destroyError: unknown = null;
   const destroyDocument = () => {
     destroyPromise ??= loadingTask?.destroy() ?? Promise.resolve();
     return destroyPromise;
   };
   const abortParsing = () => {
-    void destroyDocument().catch((error: unknown) => {
-      destroyError = error;
-    });
+    // The same promise is awaited in finally, where cleanup errors propagate.
+    void destroyDocument().catch(() => undefined);
   };
   try {
     loadingTask = pdfjsLib.getDocument({ data: bytes.slice(), isEvalSupported: false });
@@ -132,8 +130,5 @@ export async function parseTranscriptPdf(
     signal?.removeEventListener("abort", abortParsing);
     bytes.fill(0);
     await destroyDocument();
-    if (destroyError) {
-      throw new Error("The PDF processing task could not be released.");
-    }
   }
 }
