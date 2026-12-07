@@ -79,7 +79,7 @@ order. See the [issue #14 review notes](./docs/issue_details/issue-14-test-resul
 The Dashboard also shows career readiness as recorded skill coverage for the
 selected roadmap and employer: distinct matched target skills divided by
 distinct target skills, rounded to a whole percent. It explains the counts and
-formula and updates when recorded courses or the goal change. Missing goals,
+formula and updates when recorded courses, experiences, or the goal change. Missing goals,
 empty targets, and unavailable course data show guidance. This score is not a
 hiring probability or verified mastery. See the
 [issue #13 review notes](./docs/issue_details/issue-13-test-results.md).
@@ -119,8 +119,10 @@ Charlotte catalog. Catalog topics are suggestions, not confirmed current
 elective offerings; check the current catalog and prerequisites.
 
 The course-entry screen follows the supplied Figma course panel. The project or
-experience tab and in-progress status are shown only as disabled visual context;
-this feature handles completed courses only.
+experience tab supports adding, viewing, editing, and removing self-reported
+entries. Their supported skills are combined with course skills in Skill
+Review. Project and experience entries are saved in browser `localStorage`, not
+in PostgreSQL.
 
 ## Assignment evidence
 
