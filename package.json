@@ -21,7 +21,8 @@
     "seed": "tsx prisma/seed.ts"
   },
   "dependencies": {
-    "@prisma/client": "^6.19.0"
+    "@prisma/client": "^6.19.0",
+    "pdfjs-dist": "^4.10.38"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

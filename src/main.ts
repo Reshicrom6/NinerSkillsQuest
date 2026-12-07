@@ -16,6 +16,7 @@ import { calculateReadiness } from "./data/readiness";
 import { itineraryStore } from "./state/itineraryStore";
 import { itineraryRecommendations, activityTypeLabels } from "./data/itineraryRecommendations";
 import type { ItineraryRecommendation } from "./data/itineraryRecommendations";
+import { parseTranscriptPdf, type TranscriptCourseCandidate } from "./data/transcript";
 import "./style.css";
 
 function getApplicationRoot(): HTMLDivElement {
@@ -32,6 +33,11 @@ let searchQuery = "";
 let draftCourseId = "";
 let activeEntryTab: "course" | "experience" = "course";
 let editingExperienceId: string | null = null;
+let transcriptCandidates: TranscriptCourseCandidate[] | null = null;
+const transcriptSelectedIds = new Set<string>();
+let transcriptMessage = "";
+let transcriptController: AbortController | null = null;
+let transcriptImporting = false;
 
 let experienceDraft: ExperienceInput = {
   title: "",
@@ -116,6 +122,50 @@ function escapeHtml(value: string): string {
     return entities[character];
   });
 }
+
+function clearTranscript(): void {
+  transcriptController?.abort();
+  transcriptController = null;
+  transcriptCandidates = null;
+  transcriptSelectedIds.clear();
+  transcriptMessage = "";
+}
+
+function renderTranscriptReview(): string {
+  const completed = new Set(courseSelectionStore.getState().completedCourseIds);
+  return `
+    <section class="transcript-panel" aria-labelledby="transcript-title">
+      <h2 id="transcript-title">Review a synthetic transcript</h2>
+      <p class="transcript-privacy">Demo only: never upload a real transcript or personal information. The PDF is read in your browser; only course IDs you confirm are sent to the demo API. Demo data is shared and not private.</p>
+      <p><a href="/synthetic-transcript.pdf" download>Download the synthetic sample PDF</a></p>
+      <label class="transcript-picker-label" for="transcript-file">Choose a synthetic PDF (maximum 5 MB and 20 pages)</label>
+      <input id="transcript-file" data-focus-target="transcript-file" type="file" accept=".pdf,application/pdf" ${transcriptImporting ? "disabled" : ""} />
+      ${transcriptController ? `<p role="status">Reading synthetic PDF...</p><button type="button" class="text-button" data-discard-transcript>Cancel reading</button>` : ""}
+      ${transcriptMessage ? `<p class="transcript-message" role="status">${escapeHtml(transcriptMessage)}</p>` : ""}
+      ${transcriptCandidates ? `
+        <h3>Review extracted courses</h3>
+        <p>Nothing is saved until you select courses and confirm.</p>
+        ${transcriptCandidates.length ? `<ul class="transcript-candidate-list">
+          ${transcriptCandidates.map((candidate, index) => {
+            const id = candidate.courseId;
+            const alreadyAdded = id !== null && completed.has(id);
+            const selectable = candidate.status === "candidate" && id !== null && !alreadyAdded;
+            return `<li class="${selectable ? "transcript-candidate" : "transcript-excluded"}">
+              ${selectable ? `<label><input type="checkbox" data-transcript-course="${escapeHtml(id)}" data-focus-target="transcript-course-${index}" ${transcriptSelectedIds.has(id) ? "checked" : ""} ${transcriptImporting ? "disabled" : ""} /> ` : ""}
+              ${escapeHtml(candidate.code)} - ${escapeHtml(candidate.title)}${candidate.grade ? ` (${escapeHtml(candidate.grade)})` : ""}
+              ${selectable ? "</label>" : ` - ${escapeHtml(alreadyAdded ? "Already added" : candidate.reason ?? "Not eligible")}`}
+            </li>`;
+          }).join("")}
+        </ul>` : `<p>No course rows were recognized in this PDF.</p>`}
+        <div class="transcript-actions">
+          <button type="button" class="button button-secondary" data-confirm-transcript ${transcriptImporting || transcriptSelectedIds.size === 0 || courseSelectionStore.getState().isLoading ? "disabled" : ""}>${transcriptImporting ? "Saving courses..." : "Confirm selected courses"}</button>
+          <button type="button" class="text-button" data-discard-transcript ${transcriptImporting ? "disabled" : ""}>Discard preview</button>
+        </div>
+      ` : ""}
+    </section>
+  `;
+}
+
 function resetExperienceDraft(): void {
   editingExperienceId = null;
   experienceDraft = {
@@ -739,11 +789,13 @@ function render(focusTarget?: string): void {
         }
 
         <button class="button button-secondary add-button" type="submit" ${
-          draftCourse ? "" : "disabled"
+          draftCourse && !transcriptImporting ? "" : "disabled"
         }>
           Add course to list
         </button>
       </form>
+
+      ${renderTranscriptReview()}
 
       <section class="added-items" aria-labelledby="added-title">
         <h2 id="added-title">Added items · ${state.completedCourses.length}</h2>
@@ -768,6 +820,7 @@ function render(focusTarget?: string): void {
                           type="button"
                           data-remove-course="${escapeHtml(course.id)}"
                           aria-label="Remove ${escapeHtml(course.code)} — ${escapeHtml(course.title)}"
+                          ${transcriptImporting ? "disabled" : ""}
                         >
                           Remove
                         </button>
@@ -937,6 +990,9 @@ function render(focusTarget?: string): void {
     nextFocus?.focus();
     if (
       nextFocus instanceof HTMLInputElement &&
+      ["text", "search", "url", "tel", "password"].includes(nextFocus.type) &&
+      activeElement instanceof HTMLElement &&
+      activeElement.dataset.focusTarget === activeFocusTarget &&
       selectionStart !== null &&
       selectionEnd !== null
     ) {
@@ -948,6 +1004,7 @@ function render(focusTarget?: string): void {
     button.addEventListener("click", () => {
       const tab = button.dataset.entryTab;
       if (tab === "course" || tab === "experience") {
+        if (tab !== "course") clearTranscript();
         activeEntryTab = tab;
         render();
       }
@@ -991,6 +1048,64 @@ function render(focusTarget?: string): void {
     searchQuery = searchInput.value;
     draftCourseId = "";
     render("course-search");
+  });
+
+  root.querySelector<HTMLInputElement>("#transcript-file")?.addEventListener("change", async (event) => {
+    const input = event.currentTarget;
+    if (!(input instanceof HTMLInputElement) || !input.files?.[0]) return;
+    const file = input.files[0];
+    clearTranscript();
+    const controller = new AbortController();
+    transcriptController = controller;
+    render();
+    try {
+      const candidates = await parseTranscriptPdf(file, courses, controller.signal);
+      if (transcriptController !== controller) return;
+      transcriptCandidates = candidates;
+      transcriptMessage = "Review the extracted courses before confirming.";
+    } catch (error) {
+      if (transcriptController !== controller) return;
+      transcriptMessage = error instanceof Error ? error.message : "The PDF could not be read.";
+    } finally {
+      if (transcriptController === controller) {
+        transcriptController = null;
+        render("transcript-file");
+      }
+    }
+  });
+
+  root.querySelectorAll<HTMLInputElement>("[data-transcript-course]").forEach((input) => {
+    input.addEventListener("change", () => {
+      const id = input.dataset.transcriptCourse;
+      if (!id) return;
+      if (input.checked) transcriptSelectedIds.add(id);
+      else transcriptSelectedIds.delete(id);
+      render(input.dataset.focusTarget);
+    });
+  });
+
+  root.querySelector<HTMLButtonElement>("[data-discard-transcript]")?.addEventListener("click", () => {
+    clearTranscript();
+    render("transcript-file");
+    announce("Transcript preview discarded.");
+  });
+
+  root.querySelector<HTMLButtonElement>("[data-confirm-transcript]")?.addEventListener("click", async () => {
+    if (transcriptImporting || transcriptSelectedIds.size === 0) return;
+    transcriptImporting = true;
+    transcriptMessage = "";
+    render();
+    const result = await courseSelectionStore.addCourses([...transcriptSelectedIds]);
+    transcriptImporting = false;
+    for (const id of result.addedIds) transcriptSelectedIds.delete(id);
+    if (result.error) {
+      transcriptMessage = `${result.addedIds.length} course${result.addedIds.length === 1 ? "" : "s"} saved before an error: ${result.error} Review the remaining selections and retry.`;
+    } else {
+      clearTranscript();
+      transcriptMessage = `${result.addedIds.length} course${result.addedIds.length === 1 ? "" : "s"} saved.`;
+    }
+    render("transcript-file");
+    announce(transcriptMessage);
   });
 
   root.querySelectorAll<HTMLButtonElement>("[data-select-course]").forEach((button) => {
@@ -1203,6 +1318,7 @@ function render(focusTarget?: string): void {
   });
 
   root.querySelector<HTMLButtonElement>(".sign-out-button")?.addEventListener("click", () => {
+    clearTranscript();
     demoSessionStore.signOut();
   });
 }
@@ -1213,5 +1329,8 @@ courseSelectionStore.subscribe(() => render("course-search"));
 experienceStore.subscribe(() => render());
 careerGoalStore.subscribe(() => render());
 demoSessionStore.subscribe(() => render());
-window.addEventListener("hashchange", () => render());
+window.addEventListener("hashchange", () => {
+  if (getActivePage() !== "courses") clearTranscript();
+  render();
+});
 render();

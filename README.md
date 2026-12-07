@@ -117,6 +117,9 @@ ability. A target skill not recorded by courses can be selected to see a
 curated learning resource and a topic to investigate in the official UNC
 Charlotte catalog. Catalog topics are suggestions, not confirmed current
 elective offerings; check the current catalog and prerequisites.
+The optional synthetic transcript sample is parsed in the browser. Review
+course candidates and confirm them before import; only confirmed supported
+course IDs are saved.
 
 The course-entry screen follows the supplied Figma course panel. The project or
 experience tab supports adding, viewing, editing, and removing self-reported
@@ -151,10 +154,14 @@ issue, pull request, test, and build links required for the lab submission.
 The course catalog and mappings are illustrative, not official catalog data.
 Coursework suggestions are not verified mastery, and roadmap skill targets and
 employer profiles are fictional demo data, not verified hiring requirements or
-employer endorsements. The demo session does not authenticate users or isolate one student's data
-from another. The course API uses a fixed demo student; it is not suitable for
-real student data. Career-goal persistence remains browser-local. Transcript
-upload and other backend workflows are not included.
+employer endorsements. The demo session does not authenticate users or isolate
+one student's data from another. The course API uses a fixed demo student; it
+is not suitable for real student data. Career-goal persistence remains
+browser-local. Transcript parsing supports only the synthetic sample format;
+do not upload a real transcript or personal information. The PDF is read in
+the browser, and only selected course IDs are sent to the shared demo API
+after confirmation. Discarding a preview does not save coursework; if saving
+some courses fails, the preview reports which operation failed and can be retried.
 
 ## AI-use disclosure
 
