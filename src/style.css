@@ -735,3 +735,30 @@ select {
     grid-template-columns: 1fr;
   }
 }
+/* Empty-state card */
+.empty-state {
+  text-align: center;
+  padding: 28px 20px;
+  background-color: #eef5f1;
+  border: 1px dashed #a3b8ad;
+  border-radius: 12px;
+  margin: 16px 0;
+}
+
+.empty-state-icon {
+  display: block;
+  font-size: 32px;
+  margin-bottom: 12px;
+}
+
+.empty-state h3 {
+  color: #005035;
+  margin-bottom: 10px;
+}
+
+.empty-state p {
+  color: #52665b;
+  font-size: 14px;
+  line-height: 1.6;
+  margin: 6px 0;
+}

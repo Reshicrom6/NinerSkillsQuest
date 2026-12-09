@@ -341,10 +341,21 @@ function render(focusTarget?: string): void {
                     : `<p class="mapped-empty">No mapped skills are available for the selected courses.</p>`
                 }
               </div>`
-            : draftCourse
-              ? ""
-              : `<p class="mapped-empty">No courses selected yet. Add a supported course to see its mapped skills.</p>`
-        }
+            : `<div class="empty-state">
+    <span class="empty-state-icon" aria-hidden="true">
+      📚
+    </span>
+    <h3>No courses added yet</h3>
+    <p>
+      Search for a completed course above to start
+      building your skills profile.
+    </p>
+    <p>
+      Your mapped skills will appear here
+      after you add a course.
+    </p>
+  </div>`
+              }
       </section>
 
       <section class="career-goal" aria-labelledby="career-goal-title">
