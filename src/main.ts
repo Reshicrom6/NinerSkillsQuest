@@ -149,6 +149,21 @@ function render(focusTarget?: string): void {
     state.skills.map((skill) => skill.id),
     careerGoal.targetProfile?.skillIds ?? null,
   );
+  const matchedCount =
+  skillComparison.matchedSkillIds.length;
+
+const unmatchedCount =
+  skillComparison.unmatchedTargetSkillIds.length;
+
+const totalTargetSkills =
+  matchedCount + unmatchedCount;
+
+const skillProgress =
+  totalTargetSkills > 0
+    ? Math.round(
+        (matchedCount / totalTargetSkills) * 100
+      )
+    : 0;
   recommendationStore.setMissingSkillIds(skillComparison.unmatchedTargetSkillIds);
   const recommendationState = recommendationStore.getState();
   const selectedMissingSkillId = recommendationState.selectedSkillId;
@@ -341,10 +356,21 @@ function render(focusTarget?: string): void {
                     : `<p class="mapped-empty">No mapped skills are available for the selected courses.</p>`
                 }
               </div>`
-            : draftCourse
-              ? ""
-              : `<p class="mapped-empty">No courses selected yet. Add a supported course to see its mapped skills.</p>`
-        }
+            : `<div class="empty-state">
+    <span class="empty-state-icon" aria-hidden="true">
+      📚
+    </span>
+    <h3>No courses added yet</h3>
+    <p>
+      Search for a completed course above to start
+      building your skills profile.
+    </p>
+    <p>
+      Your mapped skills will appear here
+      after you add a course.
+    </p>
+  </div>`
+              }
       </section>
 
       <section class="career-goal" aria-labelledby="career-goal-title">
@@ -441,6 +467,29 @@ function render(focusTarget?: string): void {
                 <p class="skill-gap-note">
                   Course mappings show possible exposure only. A target skill not recorded here does not mean you lack it.
                 </p>
+                <div class="career-progress">
+  <h3>Career skill coverage</h3>
+
+  <div class="progress-details">
+    <strong>${skillProgress}%</strong>
+    <span>
+      ${matchedCount} of ${totalTargetSkills}
+      target skills matched
+    </span>
+  </div>
+
+  <progress
+    class="skill-progress-bar"
+    value="${skillProgress}"
+    max="100"
+    aria-label="Career target skill coverage">
+  </progress>
+
+  <p class="progress-note">
+    Based on your recorded course mappings,
+    not verified skill mastery.
+  </p>
+</div>                
                 <div class="skill-gap-group">
                   <h3>Matches · ${skillComparison.matchedSkillIds.length}</h3>
                   ${
